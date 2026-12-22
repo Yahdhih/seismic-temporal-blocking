@@ -1,0 +1,10 @@
+# LaTeX and build leftovers
+paper/*
+!paper/paper.tex
+!paper/paper.pdf
+!paper/paper.sty
+results/job.sh
+src/archive/
+src/go.sh
+__pycache__/
+.DS_Store

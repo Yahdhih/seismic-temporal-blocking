@@ -1,0 +1,79 @@
+\documentclass[10pt]{article}\usepackage{paper}\begin{document}
+\papertitle{Fewer Trips to Memory, Fewer Roundings}{Temporal blocking for 16-bit seismic wave simulation on a GPU}
+\begin{abstract}
+Storing a wave field in 16 bits halves memory traffic, but every store rounds the field. Temporal blocking computes $T$ time steps per trip to memory, so it also divides the number of roundings by $T$. We measure both effects for a 3D acoustic solver of order 8. With 32-bit values in cache and 16-bit values in memory, the rounding error follows $1/\sqrt{T}$ to within 0.2\,\%, without any fitted constant. A control run with the same blocking but a 16-bit cache gains no accuracy, which isolates the cause. The speed effect depends on the card: blocking gives $+27\,\%$ in 16 bits and $+66\,\%$ in 32 bits on an NVIDIA L4, but loses speed on a T4 and on an A100. One ratio, measured in advance, separates the two cases. Compared with compensated sums, the other known cure, blocking with $T=4$ reaches the same accuracy 2.8 times faster on the L4; the two combine, and the law still holds. An absorbing layer reduces the gain of blocking on that card to $+11\,\%$ (16 bits) and $+44\,\%$ (32 bits).
+\end{abstract}
+\section{The dilemma}
+Seismic imaging solves the wave equation thousands of times, and the solver waits for memory, not for arithmetic. Two remedies exist. \emph{Store in 16 bits}: about twice as fast on recent GPUs, with an error judged acceptable in seismic imaging~\cite{fab}; adding small increments to large values is what hurts~\cite{gao}. \emph{Block in time}: compute several steps in cache before writing back~\cite{an5d,ebisu}, at the price of a complex code. They are usually judged separately, one on accuracy, the other on speed.
+
+They interact. If intermediate steps stay in 32 bits in cache, the field is rounded once every $T$ steps. \textbf{This idea is not ours alone}: Bryngelson~\cite{bry} published it on 10 December 2026 for solvers streamed from flash storage, and shows large error reductions on nonlinear compressible flows: a factor 53 for 64 steps in one test, 159 for 16 steps in another. No simple law emerges, and the accuracy study does not cover the wave equation. We ask three questions left open: what is the exact law on a linear wave, does it come from the roundings and nothing else, and when does it pay inside a single GPU, including against the other known cure, compensated sums?
+\section{Method}
+\textbf{Equation.} With $k=v^2\Delta t^2/h^2$ and $L$ the 25-point Laplacian of order 8, we store the pressure $p$ and its increment $d$:
+\[ d^{\,n+1}=d^{\,n}+k\,L\,p^{\,n},\qquad p^{\,n+1}=p^{\,n}+d^{\,n+1}. \]
+This form keeps small numbers small. The common alternative stores two pressure levels, $p^n$ and $p^{n-1}$. All arithmetic is in 32 bits. In 16-bit runs, $p$ and $d$ are scaled by constant powers of two; $k$ is a 16-bit \emph{fixed-point} number, $k=k_0+k_1u$, because its range is known. With 32-bit fields, this map adds almost no error (3.1 against $2.9\times10^{-5}$), whereas a floating-point 16-bit map gives $3.4\times10^{-4}$.
+\begin{figure}[H]\centering\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[box](m){memory (DRAM)\\$p,d$ in \textbf{16 bits}};\node[obox,right=of m](a){step 1};\node[gbox,right=of a](c1){L2 cache ring\\\textbf{32 bits}};\node[obox,right=of c1](b){step 2 \dots};\node[gbox,right=of b](c2){L2 cache ring\\\textbf{32 bits}};\node[obox,right=of c2](e){step $T$};
+\draw[ar](m)--(a);\draw[ar](a)--(c1);\draw[ar](c1)--(b);\draw[ar](b)--(c2);\draw[ar](c2)--(e);
+\draw[ar,color=pred](e.south)--++(0,-.55)-|node[pos=.25,below,font=\scriptsize,color=pred]{one rounding for $T$ steps, written in place}(m.south);
+\end{tikzpicture}\caption{One trip to memory. The field is rounded only on the way back.}\end{figure}
+\textbf{Blocking.} The grid is swept by slabs of planes; step $l+1$ follows step $l$ a few planes behind. Intermediate planes live in ring buffers sized to fit the L2 cache. Tiles are skewed in $y$, and the border rows are saved, so no point is computed twice. The update is done in place, with three 16-bit numbers per point, as in the two-level form.
+
+\textbf{Compensated sums.} The competing cure~\cite{gao} keeps what each rounding loses and adds it back at the next step. We wrote it for our form: after computing the exact new value $v$ in 32 bits, we store $v$ and the residual $v-\mathrm{round}(v)$, both in 16 bits. It can apply to $p$, to $d$, or to both, and can be combined with blocking, where one residual of $p$ is stored per trip.
+
+\textbf{Absorbing layer.} On all faces but the top (free surface), a layer of 20 points (24 in the accuracy tests) damps the wave: $d^{\,n+1}=\left((1-\eta)\,d^{\,n}+k\,L\,p^{\,n}\right)/(1+\eta)$, with $\eta$ quadratic in depth and computed on the fly, so no field is added. It is simpler and weaker than the perfectly matched layers of production codes. In a uniform medium, 2.4\,\% of the peak amplitude remains after 2400 steps, against 97\,\% without the layer. Unless stated otherwise, results are without it.
+
+\textbf{A fair baseline.} Every kernel, blocked or not, uses the same optimised vector loads. For each card and format, we keep the best variant on both sides. The unblocked baseline uses the two-level form, which moves fewer bytes (8 per point and step, against 10 for the increment form in 16 bits).
+
+\textbf{Tests.} Error: $192^3$ points, layered and varying velocity, against the same scheme in 64 bits. Speed: $512^3$ points ($384^3$ on the T4), median of 5 runs, on Google Colab. As an external reference, we time Deepwave 0.1.1~\cite{dw}, an open-source CUDA propagator (32 bits, order 8), on the same L4 and grid.
+\section{Results}
+\subsection{Accuracy: a law in $1/\sqrt{T}$}
+The scheme is linear, so each rounding adds its own small wave. If these are independent, their variances add, and $n$ steps contain $n/T$ roundings:
+\[ \varepsilon(T)=\varepsilon(1)/\sqrt{T}. \]
+\fig{error.pdf}{Left: growth of the error with time. Right: error after 3600 steps against $T$. The grey curve is a prediction from the $T=1$ point only.}
+Measured ratios $\varepsilon(1)/\varepsilon(T)$ for $T=2,3,4$ are 1.414, 1.734 and 2.002; the law predicts 1.414, 1.732 and 2.
+
+\textbf{The control confirms the cause.} We ran the same blocked code with 16 bits in cache too. The number of roundings returns to one per step, and the error returns to its $T=1$ value (0.96\,\%). The gain therefore comes from the skipped roundings, not from the new order of operations.
+
+\textbf{The formulation matters more than $T$.} Storing increments instead of two levels divides the error by 2.6; blocking with $T=4$ adds a factor 2. Together: from 2.5\,\% to 0.48\,\%. In 32 bits, blocking changes nothing (0.013\,\%), since arithmetic rounds as much as storage.
+\subsection{Speed: it depends on the card}
+\fig{speed.pdf}{Left: speed on three cards; bars show the range of 5 runs. Right: gain of blocking against the headroom $H$.}
+\begin{table}[H]\centering\small\caption{Speed in billions of points per second. ``16-bit cache'' is the control version, faster but without the accuracy gain. ``In cache'': unblocked kernel on a small grid that fits in L2.}\input{../results/speed.tex}\end{table}
+On the L4, memory is slow and the cache large (48\,MB): blocking wins in both formats. On the A100, memory feeds the unblocked kernel almost as fast as the cache does: blocking only adds work, and \textbf{halves the 16-bit speed}. The T4 has a small cache (4\,MB) and also loses.
+
+(On the A100, $H<1$ in 32 bits: launching kernels on a small grid costs more than the cache saves.) The ratio $H$ of the speed in cache to the speed from memory sorts the cases: below 1.6, blocking loses; above 3, it wins. The actual gain stays well below $H$, because 32-bit rings bring back cache traffic that the 16-bit storage had removed. This also explains why 32-bit runs gain more.
+\subsection{Against compensated sums and an existing code}
+\fig[.68\linewidth]{tradeoff.pdf}{Speed and error of the 16-bit versions on the L4. Lower right is better. Numbers give $T$.}
+\begin{table}[H]\centering\small\caption{L4, $512^3$, billions of points per second; error after 3600 steps on $192^3$, without layer. Bytes: storage per grid point, velocity map included. $^*$Deepwave uses a perfectly matched layer on six faces, added outside the grid: better absorption, more work. This column does not compare like with like.}\input{../results/strong.tex}\end{table}
+\textbf{Same accuracy, 2.8 times faster.} Compensating $p$ and $d$ brings the error to 0.47\,\%, blocking with $T=4$ to 0.48\,\%. But compensation moves 18 bytes per point and step instead of 8, and runs at 12.4 billion points per second, below plain 32-bit code (15.0), which uses the same memory and is more accurate. Blocking runs at 34.9. Compensation keeps one advantage: it is far simpler to write.
+
+\textbf{The two combine.} Compensating $p$ alone does most of the work (0.53\,\%); $d$ alone does almost nothing (0.93\,\%). Blocking with a compensated $p$ again follows the law, from its own $T=1$ point: ratios 1.414, 1.734 and 2.00. At $T=4$ the error is 0.27\,\%, 1.8 times below compensation alone, at 2.5 times its speed.
+
+\textbf{The baseline is not weak.} Without layers, our unblocked 32-bit kernel is 1.2 times faster than Deepwave. Deepwave also computes gradients and handles many physical models; we do not.
+
+\textbf{The layer costs something.} The unblocked kernels lose nothing, the blocked ones 2 to 17\,\%, more for large $T$, probably because cached steps have no idle time to hide the extra work. The gain of blocking falls from $+25\,\%$ (in this session; $+27\,\%$ in Table 1) to $+11\,\%$ in 16 bits, where $T=2$ is now best, and from $+66\,\%$ to $+44\,\%$ in 32 bits. The accuracy law is unchanged with the layer (1.42, 1.74, 2.01 after 1200 steps).
+\subsection{Does the remaining error matter?}
+\begin{table}[H]\centering\small\caption{Columns 2 to 4: total error against the \emph{exact} solution in a uniform medium. Last columns: seismic image of one shot, with the absorbing layer, compared with the 64-bit image.}\input{../results/physics.tex}\end{table}
+Against the exact solution, the total error at step 600 is 2.92\,\% in 64 bits and 2.92\,\% in 16 bits with $T=4$: rounding is hidden behind the discretisation. The usual two-level 16-bit form is visibly worse, 3.35\,\%.
+\fig{rtm.pdf}{Reverse time migration of one shot over a dome (dashed: true interfaces), section at mid-$y$. One shot lights only the top of the dome. Errors are magnified 50 times. These images were computed without the absorbing layer.}
+In the migrated image, the error falls from 1.1\,\% to 0.18\,\%, a factor 6.1; compensation on top gives 0.16\,\%.
+\begin{finding}\begin{itemize}[leftmargin=1.2em]\item Always store increments, and the velocity map in fixed point: it costs nothing in memory.\item Measure $H$ first: run the plain kernel on a grid that fits in cache, then on a large one. If $H>3$ (L4), block in time with 32-bit rings: faster \emph{and} more accurate. If $H<1.6$ (T4, A100), blocking costs up to half the speed; use it only if the accuracy is needed. Between the two, we have no data.\item To reach a target error $\varepsilon^\star$, take $T\ge(\varepsilon(1)/\varepsilon^\star)^2$. If $T$ is limited, compensate $p$ as well, not $d$.\item If blocking loses on your card and accuracy matters, compare compensated sums with plain 32-bit code first: on the L4, 32 bits are faster and more accurate.\end{itemize}\end{finding}
+\section{Limitations}
+\begin{itemize}\item Six points, from three cards, support the rule on $H$. The exact threshold is unknown.
+\item Acoustic waves only, one shot in the image test. The absorbing layer is a simple one; a perfectly matched layer stores more fields and would probably reduce the gain further.
+\item The layer, the compensated sums and Deepwave were timed on the L4 only.
+\item Longest run: 3600 steps. The error grows slightly faster than $\sqrt{n}$ with the number of steps $n$. The law in $T$ was verified for $T\le4$.
+\item The scaling constants assume that the source amplitude is known.
+\item The compensated sums are our own version for the second-order form, not the code of Gao and Harms, who treat a first-order system. Their cost may differ there.
+\item Deepwave is one existing code among several. Its accuracy was not compared.
+\item A 2024 paper combines tensor cores and temporal blocking for stencils~\cite{tc}. We could not access its text and cannot say how it treats rounding.\end{itemize}
+\section{Reproducibility}
+\texttt{src/wave.cu} (all kernels, one file), \texttt{src/job\_final.sh}, \texttt{job\_strong.sh}, \texttt{job\_real.sh}, \texttt{job\_layer.sh} (runs), \texttt{src/dw\_gpu.py} (Deepwave), \texttt{src/figs.py} (every figure and table from \texttt{results/}). Errors measured on the three cards (step 480) agree to the three digits printed.
+\begin{thebibliography}{9}\small
+\bibitem{fab} G. Fabien-Ouellet, Seismic Modeling and Inversion Using Half-Precision Floating-Point Numbers, \emph{Geophysics} 85(3), 2020.
+\bibitem{gao} L. Gao, K. Harms, Half Precision Wave Simulation, arXiv:2310.00236, 2023.
+\bibitem{bry} S. H. Bryngelson, Beyond GPU Memory at In-Core Speed: Streaming PDE Solvers from Near-Node Flash, arXiv:2612.10012, 2026.
+\bibitem{an5d} K. Matsumura et al., AN5D: Automated Stencil Framework for High-Degree Temporal Blocking on GPUs, \emph{CGO}, 2020.
+\bibitem{ebisu} L. Zhang et al., Revisiting Temporal Blocking Stencil Optimizations, arXiv:2305.07390, 2023.
+\bibitem{dw} A. Richardson, Deepwave, version 0.1.1, software, \url{https://github.com/ar4/deepwave}.
+\bibitem{tc} Accelerating Stencil Computations on a GPU by Combining Using Tensor Cores and Temporal Blocking, \emph{GPGPU Workshop}, 2024, doi:10.1145/3649411.3649412.
+\end{thebibliography}\end{document}

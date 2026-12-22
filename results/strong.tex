@@ -1,0 +1,11 @@
+\begin{tabular}{lrrrr}\toprule
+Version & bytes/point & no layer & with layer & error \\\midrule
+Deepwave 0.1.1, 32 bits & -- & 12.2 & 7.8$^*$ & -- \\
+32 bits, $T=1$ & 12 & 15.0 & 15.1 & 0.013\,\% \\
+32 bits, blocked, $T=4$ & 12 & 24.9 & 21.7 & 0.013\,\% \\
+16 bits, two levels, $T=1$ & 6 & 29.0 & 29.6 & 2.5\,\% \\
+16 bits, compensated ($p$ and $d$), $T=1$ & 12 & 12.4 & 12.4 & 0.47\,\% \\
+16 bits, blocked, $T=2$ & 6 & 35.8 & 32.9 & 0.68\,\% \\
+16 bits, blocked, $T=4$ & 6 & 34.9 & 29.1 & 0.48\,\% \\
+16 bits, blocked and compensated, $T=4$ & 8 & 30.6 & 25.5 & 0.27\,\% \\
+\bottomrule\end{tabular}
